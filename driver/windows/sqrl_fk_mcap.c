@@ -9,9 +9,15 @@
  *   sqrl_fk_mcap loop [<address> [<bytes>]]
  *                                     XDMA loop test: write a pattern with H2C DMA, read it back with C2H DMA,
  *                                     compare; without an address: the BRAM and both HBM stacks
+ *   sqrl_fk_mcap poll <offset> <mask> <value> [<ms>]
+ *                                     wait until (BAR register & mask) == value, polled in the driver (2.1)
+ *   sqrl_fk_mcap bench [<address> [<bytes>]]
+ *                                     register access times (single, batch, poll) and DMA rates as the caller sees
+ *                                     them, buffered and direct requests, with the data checked (2.1)
  *
- * Options (before the command): -d <n> board index (default 0), -b <n> BAR for read/write (default 0),
- * -f load even if the design switch says stage 2 is already loaded, -n <n> loop test iterations (default 10).
+ * Options (before the command): -d <n> board index (default 0), -b <n> BAR for read/write/poll (default 0),
+ * -f load even if the design switch says stage 2 is already loaded, -n <n> loop test and bench iterations
+ * (default 10).
  */
 #include <windows.h>
 #include <winioctl.h>
@@ -432,6 +438,185 @@ failed:
     return 1;
 }
 
+static void need_version(ULONG version, const char *what)
+{
+    if (g_info.Version < version) {
+        fprintf(stderr, "%s needs sqrlfk.sys %lu.%lu or later (installed: %lu.%lu)\n", what, version >> 16,
+                version & 0xFFFF, g_info.Version >> 16, g_info.Version & 0xFFFF);
+        exit(1);
+    }
+}
+
+/* Waits until (register & mask) == value, in requests of up to 1 s (the driver's limit), at most <ms> in all. */
+static int cmd_poll(ULONG bar, ULONG offset, ULONG mask, ULONG value, ULONG ms)
+{
+    SQRLFK_POLL p;
+    SQRLFK_POLL_RESULT r;
+    ULONGLONG left = (ULONGLONG)ms * 1000, total = 0;
+    ULONG reads = 0;
+
+    need_version(0x00020001, "poll");
+    p.Bar = bar;
+    p.Offset = offset;
+    p.Mask = mask;
+    p.Value = value;
+    p.SpinUs = 1000;
+    do {
+        p.TimeoutUs = (ULONG)(left < SQRLFK_POLL_MAX_US ? left : SQRLFK_POLL_MAX_US);
+        dev_ioctl(IOCTL_SQRLFK_POLL, &p, sizeof(p), &r, sizeof(r), "poll");
+        reads += r.Reads;
+        total += r.Nanoseconds;
+        left -= p.TimeoutUs;
+    } while (!r.Done && left > 0);
+    printf("BAR%lu 0x%05lX = 0x%08lX: %s after %.3f ms, %lu reads\n", bar, offset, r.Last,
+           r.Done ? "condition met" : "timeout", total / 1e6, reads);
+    return r.Done ? 0 : 1;
+}
+
+/* One direct XDMA request (2.1): the caller's buffer, no copies by the I/O manager. */
+static BOOL dma_direct(BOOL c2h, ULONGLONG card, void *data, ULONG length)
+{
+    SQRLFK_DMA q;
+    DWORD returned;
+
+    q.CardAddress = card;
+    q.Length = length;
+    q.Channel = 0;
+    if (DeviceIoControl(g_dev, c2h ? IOCTL_SQRLFK_DMA_READ_DIRECT : IOCTL_SQRLFK_DMA_WRITE_DIRECT, &q, sizeof(q), data,
+                        length, &returned, NULL))
+        return TRUE;
+    printf("%s direct DMA at 0x%llX failed: error %lu (21: no XDMA engine, 121: timeout, 1117: engine error)\n",
+           c2h ? "C2H" : "H2C", card, GetLastError());
+    return FALSE;
+}
+
+static double seconds(LARGE_INTEGER t0, LARGE_INTEGER t1)
+{
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    return (double)(t1.QuadPart - t0.QuadPart) / freq.QuadPart;
+}
+
+/* Register access times and the DMA rates a caller sees (wall clock around the requests, copies included). */
+static int cmd_bench(int argc, char **argv, int i, int iterations)
+{
+    enum { SINGLE = 10000, BATCH = 1000, BATCHES = 100, POLLS = 1000 };
+    ULONGLONG card = HBM0_ADDRESS;
+    ULONG length = 64u << 20, reg = DNA_READY, n, k, done, chunk;
+    static SQRLFK_REG_OP ops[BATCH];
+    static ULONG results[BATCH];
+    SQRLFK_POLL p = { 0, DNA_READY, 0, 0, 0, 0 };
+    SQRLFK_POLL_RESULT pr;
+    SQRLFK_DMA_RESULT r;
+    LARGE_INTEGER t0, t1;
+    double h2c = 0, c2h = 0, bh2c = 0, bc2h = 0;
+    ULONG *out, *in, bad = 0;
+    int it;
+
+    need_version(0x00020001, "bench");
+    if (i < argc)
+        card = parse_number64(argv[i]);
+    if (i + 1 < argc)
+        length = parse_number(argv[i + 1]);
+    if (length == 0 || (length & 3) || length > SQRLFK_DMA_DIRECT_MAX) {
+        fprintf(stderr, "Length must be a multiple of 4 from 4 to %u bytes\n", (unsigned)SQRLFK_DMA_DIRECT_MAX);
+        return 1;
+    }
+    /* Without stage 2 no AXI slave answers: every BAR0 read then lasts a PCIe completion timeout. */
+    if (bar_read(0, reg) == 0xFFFFFFFF) {
+        fprintf(stderr, "BAR0 0x%04lX reads all ones: stage 2 is not running, nothing to measure\n", reg);
+        return 1;
+    }
+
+    QueryPerformanceCounter(&t0);
+    for (k = 0; k < SINGLE; k++)
+        (void)bar_read(0, reg);
+    QueryPerformanceCounter(&t1);
+    printf("BAR0 0x%04lX reads: single requests %.2f us each", reg, seconds(t0, t1) * 1e6 / SINGLE);
+    for (k = 0; k < BATCH; k++) {
+        ops[k].Op = SQRLFK_REG_READ;
+        ops[k].Bar = 0;
+        ops[k].Offset = reg;
+        ops[k].Value = 0;
+    }
+    QueryPerformanceCounter(&t0);
+    for (k = 0; k < BATCHES; k++)
+        dev_ioctl(IOCTL_SQRLFK_REG_BATCH, ops, sizeof(ops), results, sizeof(results), "register batch");
+    QueryPerformanceCounter(&t1);
+    printf(", batches of %d %.3f us each", BATCH, seconds(t0, t1) * 1e6 / (BATCHES * BATCH));
+    QueryPerformanceCounter(&t0);
+    for (k = 0; k < POLLS; k++)
+        dev_ioctl(IOCTL_SQRLFK_POLL, &p, sizeof(p), &pr, sizeof(pr), "poll");
+    QueryPerformanceCounter(&t1);
+    printf("; a poll that holds at once %.2f us\n", seconds(t0, t1) * 1e6 / POLLS);
+
+    if (g_info.DmaBar == SQRLFK_NO_BAR || g_info.DmaBufferSize == 0) {
+        fprintf(stderr, "No XDMA DMA BAR or no DMA buffer in the driver\n");
+        return 1;
+    }
+    n = length / 4;
+    out = VirtualAlloc(NULL, length, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    in = VirtualAlloc(NULL, length, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    g_dma = malloc(sizeof(SQRLFK_DMA_RESULT) + g_info.DmaBufferSize);
+    if (out == NULL || in == NULL || g_dma == NULL) {
+        fprintf(stderr, "Out of memory\n");
+        return 1;
+    }
+    for (it = 0; it < iterations && bad == 0; it++) {
+        ULONG s = ((ULONG)(card >> 12) ^ (ULONG)(it + 1) * 0x9E3779B9u) | 1;
+        for (k = 0; k < n; k++) {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            out[k] = s;
+        }
+        /* Buffered requests of the DMA buffer's size (2.0), then direct requests of the whole length (2.1). */
+        QueryPerformanceCounter(&t0);
+        for (done = 0; done < length; done += chunk) {
+            chunk = min(length - done, g_info.DmaBufferSize);
+            if (!dma_transfer(FALSE, card + done, (PUCHAR)out + done, chunk, &r))
+                return 1;
+        }
+        QueryPerformanceCounter(&t1);
+        bh2c += seconds(t0, t1);
+        QueryPerformanceCounter(&t0);
+        for (done = 0; done < length; done += chunk) {
+            chunk = min(length - done, g_info.DmaBufferSize);
+            if (!dma_transfer(TRUE, card + done, (PUCHAR)in + done, chunk, &r))
+                return 1;
+        }
+        QueryPerformanceCounter(&t1);
+        bc2h += seconds(t0, t1);
+        for (k = 0; k < n; k++)
+            if (in[k] != out[k] && bad++ == 0)
+                printf("Buffered: data error at 0x%llX: wrote 0x%08lX, read 0x%08lX\n", card + 4ULL * k, out[k], in[k]);
+
+        memset(in, 0, length);
+        QueryPerformanceCounter(&t0);
+        if (!dma_direct(FALSE, card, out, length))
+            return 1;
+        QueryPerformanceCounter(&t1);
+        h2c += seconds(t0, t1);
+        QueryPerformanceCounter(&t0);
+        if (!dma_direct(TRUE, card, in, length))
+            return 1;
+        QueryPerformanceCounter(&t1);
+        c2h += seconds(t0, t1);
+        for (k = 0; k < n; k++)
+            if (in[k] != out[k] && bad++ == 0)
+                printf("Direct: data error at 0x%llX: wrote 0x%08lX, read 0x%08lX\n", card + 4ULL * k, out[k], in[k]);
+    }
+    printf("DMA 0x%09llX, %lu KB x %d, as the caller sees it:\n", card, length / 1024, it);
+    printf("  buffered, %4lu KB requests: H2C %5.0f MB/s, C2H %5.0f MB/s\n", g_info.DmaBufferSize / 1024,
+           (double)length * it / bh2c / 1e6, (double)length * it / bc2h / 1e6);
+    printf("  direct, one request:        H2C %5.0f MB/s, C2H %5.0f MB/s\n", (double)length * it / h2c / 1e6,
+           (double)length * it / c2h / 1e6);
+    printf("  data %s\n", bad ? "ERRORS" : "OK");
+    VirtualFree(out, 0, MEM_RELEASE);
+    VirtualFree(in, 0, MEM_RELEASE);
+    return bad ? 1 : 0;
+}
+
 static int cmd_loop(int argc, char **argv, int i, int iterations)
 {
     ULONG size = g_info.DmaBufferSize, length;
@@ -473,7 +658,12 @@ static __declspec(noreturn) void usage(void)
             "  write <offset> <value>\n"
             "  loop [<address> [<bytes>]]\n"
             "                       XDMA loop test (H2C write, C2H read back, compare); without an address:\n"
-            "                       BRAM 0x200000000, HBM stack 0 0x0 and stack 1 0x100000000\n");
+            "                       BRAM 0x200000000, HBM stack 0 0x0 and stack 1 0x100000000\n"
+            "  poll <offset> <mask> <value> [<ms>]\n"
+            "                       wait until (BAR register & mask) == value (default 1000 ms; driver 2.1)\n"
+            "  bench [<address> [<bytes>]]\n"
+            "                       register access times and DMA rates, buffered and direct requests\n"
+            "                       (default HBM stack 0 0x0, 64 MB; driver 2.1)\n");
     exit(1);
 }
 
@@ -509,6 +699,11 @@ int main(int argc, char **argv)
         return cmd_dna();
     if (strcmp(cmd, "loop") == 0)
         return cmd_loop(argc, argv, i, iterations < 1 ? 1 : iterations);
+    if (strcmp(cmd, "bench") == 0)
+        return cmd_bench(argc, argv, i, iterations < 1 ? 1 : iterations);
+    if (strcmp(cmd, "poll") == 0 && i + 2 < argc)
+        return cmd_poll(bar, parse_number(argv[i]), parse_number(argv[i + 1]), parse_number(argv[i + 2]),
+                        i + 3 < argc ? parse_number(argv[i + 3]) : 1000);
     if (strcmp(cmd, "read") == 0 && i < argc) {
         ULONG offset = parse_number(argv[i]);
         printf("BAR%lu 0x%05lX = 0x%08lX\n", bar, offset, bar_read(bar, offset));

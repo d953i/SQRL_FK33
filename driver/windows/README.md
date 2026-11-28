@@ -4,10 +4,14 @@
 later) and 11, 64-bit. `sqrl_fk_mcap.exe` uses it to:
 
 - load a **PCIe Tandem stage 2** bitstream through the PCIe block's MCAP (Media Configuration Access Port),
-- read and write 32-bit registers in the BARs (BAR0 is the XDMA AXI-Lite master: DNA, I2C, system monitor),
+- read and write 32-bit registers in the BARs (BAR0 is the XDMA AXI-Lite master: DNA, I2C, system monitor), one at a
+  time or in batches, and wait for a register value with a poll in the driver (2.1),
 - read the design's device DNA,
 - run XDMA transfers and the **XDMA loop test** (host to card with H2C, card to host with C2H, compare) on the
-  on-chip BRAM and both HBM stacks.
+  on-chip BRAM and both HBM stacks; since 2.1 also direct transfers of up to 256 MB from and to the caller's buffer.
+
+The register batches, polls and direct transfers are for hosts that talk to the card a lot, such as the openTPU
+accelerator's (one request per register read costs microseconds; see `sqrl_fk_mcap bench`).
 
 The full procedure (Vivado build, flash, driver build, install and test) is in
 [docs/Build_and_Test.md](../../docs/Build_and_Test.md).
@@ -80,6 +84,25 @@ sqrl_fk_mcap read 0x7008
   H2C and C2H bandwidth of the DMA engines (measured in the driver, without the copies in Windows). FK35 in a Gen4 x4
   slot: about 7.1 GB/s H2C and 6.9 GB/s C2H for 4 MB transfers to HBM.
 - `read <offset>` / `write <offset> <value>`: BAR0 registers; `-b <n>` selects another BAR, `-d <n>` another board.
+- `poll <offset> <mask> <value> [<ms>]` (2.1): waits until `(register & mask) == value`, polled in the driver in
+  requests of up to 1 s, at most `<ms>` (default 1000); prints the last value, the time and the number of reads.
+- `bench [<address> [<bytes>]]` (2.1): the time of a register read as one request, in batches of 1000 and as a poll
+  that holds at once, then the DMA rates the caller sees (wall clock around the requests, copies included) for
+  buffered requests of the DMA buffer's size and for one direct request, with the data checked (default HBM stack 0,
+  64 MB, `-n` iterations). FK35 in a Gen4 x4 slot: a register read 1.7 us as one request and 1.07 us in batches;
+  64 MB to HBM 6.3 / 6.1 GB/s direct (H2C / C2H) against 3.4 / 2.9 GB/s buffered.
+
+### Requests (`sqrlfk_ioctl.h`)
+
+| IOCTL | Since | What |
+| --- | --- | --- |
+| `GET_INFO`, `CFG_READ` | 2.0 | driver version, PCI location, BARs, MCAP offset, DMA buffer size; configuration reads |
+| `MCAP_WRITE`, `MCAP_DATA` | 2.0 | the MCAP control and write data registers (stage 2 load) |
+| `BAR_READ`, `BAR_WRITE` | 2.0 | one 32-bit BAR register |
+| `REG_BATCH` | 2.1 | up to 4096 register reads and writes in order, in one request |
+| `POLL` | 2.1 | read a register until `(value & mask) == value`, at most 1 s per request: back to back for `SpinUs`, then once per timer tick |
+| `DMA_WRITE`, `DMA_READ` | 2.0 | one XDMA transfer through the DMA buffer (data copied in the request, up to the buffer's size), with the engine time |
+| `DMA_WRITE_DIRECT`, `DMA_READ_DIRECT` | 2.1 | up to 256 MB from or to the caller's buffer (locked by Windows, no copies by the I/O manager) |
 
 A Tandem PCIe board stays at stage 1 (enumerated, BARs not answering) until `load` runs, so run it after every
 power-on, for example from a Task Scheduler task. `scripts\sqrl_fk_pcie_test.bat` runs `info`, `load`, `dna` and
@@ -90,8 +113,16 @@ power-on, for example from a Task Scheduler task. `scripts\sqrl_fk_pcie_test.bat
 - Requests go through one sequential KMDF queue at PASSIVE_LEVEL; the framework handles Plug and Play and power and
   stops the queue before the hardware is released.
 - DMA: a KMDF DMA enabler with a common buffer (4 MB, less if contiguous memory is short); data is copied through it.
-  Each request is one XDMA descriptor on channel 0, started and polled by the driver; the XDMA interrupts stay
-  disabled (the driver has no interrupt handler). It turns on bus mastering for the board if Windows has not.
+  Each transfer is one XDMA descriptor on channel 0, started and polled by the driver; the XDMA interrupts stay
+  disabled (the driver has no interrupt handler). It turns on bus mastering for the board if Windows has not. A direct
+  request moves the caller's buffer through the common buffer's two halves: while the engine moves one half, the
+  driver copies the next chunk into the other (host to card) or the previous one out of it (card to host).
+- A poll holds the queue while it waits (up to 1 s per request), like any other request: a second program using the
+  board waits for it. Polls longer than 1 s are repeated requests.
+- BAR0 is not mapped into user programs: a mapping would outlive a board that is removed or reconfigured. It would
+  not gain much either: a register read as one request takes 1.7 us, of which about 1 us is the PCIe read itself.
+- A poll's wait after its spin lasts a timer tick, 15.6 ms at Windows' default timer resolution (a 50 ms timeout
+  returned after 53.8 ms). A caller that needs a faster answer spins longer (`SpinUs`).
 - Only one driver can own the device: the Xilinx XDMA driver cannot be installed at the same time.
 - Sleep and hibernate turn the slot off, which unconfigures the FPGA.
 - MCAP writes are limited to the MCAP control and write data registers; configuration reads to the first 4 KB.

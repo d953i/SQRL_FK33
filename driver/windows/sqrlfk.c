@@ -3,9 +3,11 @@
  *
  * - MCAP (Media Configuration Access Port) registers in PCI configuration space, so sqrl_fk_mcap.exe can load
  *   a PCIe Tandem stage 2 bitstream. Only the MCAP control and write data registers can be written.
- * - 32-bit register access to the memory BARs (BAR0 is the XDMA AXI-Lite master: DNA, I2C, system monitor).
+ * - 32-bit register access to the memory BARs (BAR0 is the XDMA AXI-Lite master: DNA, I2C, system monitor), one
+ *   register or a batch of them per request, and polls of a register in the driver (2.1).
  * - XDMA transfers between a DMA common buffer and the card's AXI memory (HBM, DMA loop test BRAM): one polled
- *   descriptor per request on channel 0; the XDMA interrupts stay disabled.
+ *   descriptor per transfer on channel 0; the XDMA interrupts stay disabled. The direct requests (2.1) move the
+ *   caller's locked buffer through the two halves of the common buffer, copying one while the engine runs the other.
  *
  * \Device\SqrlFk<n> (\\.\SqrlFk<n>), n = 0 for the first board; only SYSTEM and Administrators can open it.
  * Requests go through one sequential, power-managed queue at PASSIVE_LEVEL. The framework stops the queue before
@@ -46,7 +48,8 @@
 #define XDMA_COMPLETED      0x00000004
 #define XDMA_IDLE_STOPPED   0x00000040
 #define XDMA_DESC_CONTROL   0xAD4B0013  /* magic, one descriptor: STOPPED | COMPLETED | EOP */
-#define DMA_DESC_SPACE      4096        /* descriptor at the start of the common buffer, data after it */
+#define DMA_DESC_SPACE      4096        /* descriptors at the start of the common buffer, data after it */
+#define DMA_DESC_HALF       64          /* the direct requests' second half: its descriptor's offset */
 
 typedef struct _XDMA_DESC {
     ULONG Control;
@@ -58,6 +61,11 @@ typedef struct _XDMA_DESC {
     ULONG NextLo;
     ULONG NextHi;
 } XDMA_DESC;
+
+typedef struct _DMA_RUN {
+    ULONG Engine;           /* the channel's register offset in the XDMA BAR */
+    LARGE_INTEGER Start;    /* performance counter when the engine started */
+} DMA_RUN;
 
 typedef struct _SQRLFK_BAR {
     ULONGLONG Address;      /* bus address (raw resource) */
@@ -194,20 +202,21 @@ static void XdmaWrite(SQRLFK_CTX *x, ULONG offset, ULONG value)
     WRITE_REGISTER_ULONG((PULONG)((PUCHAR)x->Bar[x->DmaBar].Va + offset), value);
 }
 
-/* One XDMA transfer of <length> bytes between the data part of the common buffer and <card> (AXI address), polled. */
-static void RunDma(SQRLFK_CTX *x, BOOLEAN c2h, ULONG channel, ULONGLONG card, ULONG length, SQRLFK_DMA_RESULT *r)
+/* Starts one XDMA transfer of <length> bytes between <card> (AXI address) and the common buffer's data at <offset>,
+   with its descriptor <desc> bytes into the buffer. FALSE, with r->Error set, if the engine is missing. */
+static BOOLEAN StartDma(SQRLFK_CTX *x, BOOLEAN c2h, ULONG channel, ULONG desc, ULONG offset, ULONGLONG card,
+                        ULONG length, DMA_RUN *run, SQRLFK_DMA_RESULT *r)
 {
-    ULONG engine = (c2h ? XDMA_C2H : XDMA_H2C) + channel * 0x100, status;
-    ULONGLONG host = (ULONGLONG)x->DmaPa.QuadPart + DMA_DESC_SPACE;
-    ULONGLONG src = c2h ? card : host, dst = c2h ? host : card;
-    XDMA_DESC *d = (XDMA_DESC *)x->DmaVa;
-    LARGE_INTEGER t0, t1, freq;
+    ULONGLONG host = (ULONGLONG)x->DmaPa.QuadPart + DMA_DESC_SPACE + offset;
+    ULONGLONG src = c2h ? card : host, dst = c2h ? host : card, descPa = (ULONGLONG)x->DmaPa.QuadPart + desc;
+    XDMA_DESC *d = (XDMA_DESC *)(x->DmaVa + desc);
 
     RtlZeroMemory(r, sizeof(*r));
+    run->Engine = (c2h ? XDMA_C2H : XDMA_H2C) + channel * 0x100;
     /* Identifier 0x1FC0xxxx for H2C, 0x1FC1xxxx for C2H: missing until stage 2 is loaded. */
-    if ((XdmaRead(x, engine + XDMA_ID) >> 16) != (c2h ? 0x1FC1u : 0x1FC0u)) {
+    if ((XdmaRead(x, run->Engine + XDMA_ID) >> 16) != (c2h ? 0x1FC1u : 0x1FC0u)) {
         r->Error = SQRLFK_DMA_NO_ENGINE;
-        return;
+        return FALSE;
     }
     /* No interrupts: this driver has no interrupt handler. */
     XdmaWrite(x, XDMA_IRQ + XDMA_IRQ_USER_W1C, 0xFFFFFFFF);
@@ -223,15 +232,25 @@ static void RunDma(SQRLFK_CTX *x, BOOLEAN c2h, ULONG channel, ULONGLONG card, UL
     d->NextHi = 0;
     KeMemoryBarrier();      /* descriptor in memory before the engine starts */
 
-    XdmaWrite(x, engine + XDMA_CONTROL, 0);
-    (void)XdmaRead(x, engine + XDMA_STATUS_RC);
-    XdmaWrite(x, XDMA_SGDMA + engine + XDMA_DESC_LO, (ULONG)x->DmaPa.QuadPart);
-    XdmaWrite(x, XDMA_SGDMA + engine + XDMA_DESC_HI, (ULONG)((ULONGLONG)x->DmaPa.QuadPart >> 32));
-    XdmaWrite(x, XDMA_SGDMA + engine + XDMA_DESC_ADJACENT, 0);
-    t0 = KeQueryPerformanceCounter(&freq);
-    XdmaWrite(x, engine + XDMA_CONTROL, XDMA_RUN | XDMA_IE);
+    XdmaWrite(x, run->Engine + XDMA_CONTROL, 0);
+    (void)XdmaRead(x, run->Engine + XDMA_STATUS_RC);
+    XdmaWrite(x, XDMA_SGDMA + run->Engine + XDMA_DESC_LO, (ULONG)descPa);
+    XdmaWrite(x, XDMA_SGDMA + run->Engine + XDMA_DESC_HI, (ULONG)(descPa >> 32));
+    XdmaWrite(x, XDMA_SGDMA + run->Engine + XDMA_DESC_ADJACENT, 0);
+    run->Start = KeQueryPerformanceCounter(NULL);
+    XdmaWrite(x, run->Engine + XDMA_CONTROL, XDMA_RUN | XDMA_IE);
+    return TRUE;
+}
+
+/* Polls the transfer StartDma started until its descriptor has stopped (2 s at most), then stops the engine. */
+static void WaitDma(SQRLFK_CTX *x, const DMA_RUN *run, SQRLFK_DMA_RESULT *r)
+{
+    LARGE_INTEGER t1, freq;
+    ULONG status;
+
+    (void)KeQueryPerformanceCounter(&freq);
     for (;;) {
-        status = XdmaRead(x, engine + XDMA_STATUS);
+        status = XdmaRead(x, run->Engine + XDMA_STATUS);
         t1 = KeQueryPerformanceCounter(NULL);
         if (status & ~(XDMA_BUSY | XDMA_STOPPED | XDMA_COMPLETED | XDMA_IDLE_STOPPED)) {
             r->Error = SQRLFK_DMA_ERROR;
@@ -239,21 +258,112 @@ static void RunDma(SQRLFK_CTX *x, BOOLEAN c2h, ULONG channel, ULONGLONG card, UL
         }
         if ((status & XDMA_STOPPED) && !(status & XDMA_BUSY))
             break;
-        if (t1.QuadPart - t0.QuadPart > 2 * freq.QuadPart) {
+        if (t1.QuadPart - run->Start.QuadPart > 2 * freq.QuadPart) {
             r->Error = SQRLFK_DMA_TIMEOUT;
             break;
         }
     }
-    XdmaWrite(x, engine + XDMA_CONTROL, 0);
+    XdmaWrite(x, run->Engine + XDMA_CONTROL, 0);
     r->EngineStatus = status;
-    r->Nanoseconds = (ULONGLONG)(t1.QuadPart - t0.QuadPart) * 1000000000ULL / (ULONGLONG)freq.QuadPart;
+    r->Nanoseconds = (ULONGLONG)(t1.QuadPart - run->Start.QuadPart) * 1000000000ULL / (ULONGLONG)freq.QuadPart;
 }
 
-static NTSTATUS DoIoctl(SQRLFK_CTX *x, ULONG code, PVOID buffer, ULONG inLength, ULONG outLength, ULONG_PTR *info)
+/* One XDMA transfer of <length> bytes between the data part of the common buffer and <card> (AXI address), polled. */
+static void RunDma(SQRLFK_CTX *x, BOOLEAN c2h, ULONG channel, ULONGLONG card, ULONG length, SQRLFK_DMA_RESULT *r)
+{
+    DMA_RUN run;
+
+    if (StartDma(x, c2h, channel, 0, 0, card, length, &run, r))
+        WaitDma(x, &run, r);
+}
+
+static NTSTATUS DmaStatus(ULONG error)
+{
+    return error == SQRLFK_DMA_NO_ENGINE ? STATUS_DEVICE_NOT_READY :
+           error == SQRLFK_DMA_TIMEOUT ? STATUS_IO_TIMEOUT : STATUS_DEVICE_HARDWARE_ERROR;
+}
+
+/* <length> bytes between the caller's buffer <user> and <card>, in chunks of half the DMA buffer through its two
+   halves: chunk i's copy (H2C: into its half before its transfer; C2H: out of its half after) runs while the engine
+   moves chunk i - 1 (H2C) or i + 1 (C2H) through the other half. One engine, so one transfer at a time. */
+static NTSTATUS DirectDma(SQRLFK_CTX *x, BOOLEAN c2h, ULONG channel, ULONGLONG card, PUCHAR user, ULONG length)
+{
+    ULONG half = x->DmaSize / 2, n = (length + half - 1) / half, i;
+    PUCHAR data = x->DmaVa + DMA_DESC_SPACE;
+    SQRLFK_DMA_RESULT r = { 0 };
+    DMA_RUN run = { 0 };
+
+    for (i = 0; i <= n; i++) {
+        ULONG offset = i * half, buf = (i & 1) * half;
+        ULONG chunk = i < n ? min(half, length - offset) : 0;
+        if (!c2h && i < n)
+            RtlCopyMemory(data + buf, user + offset, chunk);
+        if (i > 0) {
+            WaitDma(x, &run, &r);
+            if (r.Error != SQRLFK_DMA_OK)
+                return DmaStatus(r.Error);
+        }
+        if (i < n && !StartDma(x, c2h, channel, (i & 1) * DMA_DESC_HALF, buf, card + offset, chunk, &run, &r))
+            return DmaStatus(r.Error);
+        if (c2h && i > 0) {
+            ULONG previous = (i - 1) * half;
+            RtlCopyMemory(user + previous, data + ((i - 1) & 1) * half, min(half, length - previous));
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CheckRegister(SQRLFK_CTX *x, ULONG bar, ULONG offset)
+{
+    if (bar >= SQRLFK_MAX_BARS || x->Bar[bar].Va == NULL)
+        return STATUS_NOT_SUPPORTED;
+    if ((offset & 3) || offset > x->Bar[bar].Length - 4)
+        return STATUS_INVALID_PARAMETER;
+    return STATUS_SUCCESS;
+}
+
+static PULONG Register(SQRLFK_CTX *x, ULONG bar, ULONG offset)
+{
+    return (PULONG)((PUCHAR)x->Bar[bar].Va + offset);
+}
+
+/* Reads the register until (value & Mask) == Value or TimeoutUs: back to back for SpinUs, then once per timer tick
+   (a 1 ms relative wait lasts until the next tick at the system's timer resolution). */
+static void Poll(SQRLFK_CTX *x, const SQRLFK_POLL *p, SQRLFK_POLL_RESULT *r)
+{
+    PULONG reg = Register(x, p->Bar, p->Offset);
+    LARGE_INTEGER t0, t, freq, tick;
+    ULONGLONG timeout, spin, elapsed = 0;
+
+    RtlZeroMemory(r, sizeof(*r));
+    tick.QuadPart = -10000;
+    t0 = KeQueryPerformanceCounter(&freq);
+    timeout = (ULONGLONG)p->TimeoutUs * (ULONGLONG)freq.QuadPart / 1000000;
+    spin = (ULONGLONG)min(p->SpinUs, p->TimeoutUs) * (ULONGLONG)freq.QuadPart / 1000000;
+    for (;;) {
+        r->Last = READ_REGISTER_ULONG(reg);
+        r->Reads++;
+        t = KeQueryPerformanceCounter(NULL);
+        elapsed = (ULONGLONG)(t.QuadPart - t0.QuadPart);
+        if ((r->Last & p->Mask) == p->Value) {
+            r->Done = 1;
+            break;
+        }
+        if (elapsed >= timeout)
+            break;
+        if (elapsed >= spin)
+            (void)KeDelayExecutionThread(KernelMode, FALSE, &tick);
+    }
+    r->Nanoseconds = elapsed * 1000000000ULL / (ULONGLONG)freq.QuadPart;
+}
+
+static NTSTATUS DoIoctl(SQRLFK_CTX *x, WDFREQUEST req, ULONG code, PVOID buffer, ULONG inLength, ULONG outLength,
+                        ULONG_PTR *info)
 {
     SQRLFK_ACCESS *a = (SQRLFK_ACCESS *)buffer;
     PULONG words = (PULONG)buffer;
     ULONG value, i;
+    NTSTATUS st;
 
     switch (code) {
     case IOCTL_SQRLFK_GET_INFO: {
@@ -313,19 +423,91 @@ static NTSTATUS DoIoctl(SQRLFK_CTX *x, ULONG code, PVOID buffer, ULONG inLength,
     case IOCTL_SQRLFK_BAR_WRITE:
         if (inLength < sizeof(SQRLFK_ACCESS))
             return STATUS_BUFFER_TOO_SMALL;
-        if (a->Bar >= SQRLFK_MAX_BARS || x->Bar[a->Bar].Va == NULL)
-            return STATUS_NOT_SUPPORTED;
-        if ((a->Offset & 3) || a->Offset > x->Bar[a->Bar].Length - 4)
-            return STATUS_INVALID_PARAMETER;
+        st = CheckRegister(x, a->Bar, a->Offset);
+        if (!NT_SUCCESS(st))
+            return st;
         if (code == IOCTL_SQRLFK_BAR_WRITE) {
-            WRITE_REGISTER_ULONG((PULONG)((PUCHAR)x->Bar[a->Bar].Va + a->Offset), a->Value);
+            WRITE_REGISTER_ULONG(Register(x, a->Bar, a->Offset), a->Value);
             return STATUS_SUCCESS;
         }
         if (outLength < sizeof(ULONG))
             return STATUS_BUFFER_TOO_SMALL;
-        words[0] = READ_REGISTER_ULONG((PULONG)((PUCHAR)x->Bar[a->Bar].Va + a->Offset));
+        words[0] = READ_REGISTER_ULONG(Register(x, a->Bar, a->Offset));
         *info = sizeof(ULONG);
         return STATUS_SUCCESS;
+
+    case IOCTL_SQRLFK_REG_BATCH: {
+        SQRLFK_REG_OP *ops = (SQRLFK_REG_OP *)buffer;
+        ULONG n = inLength / sizeof(SQRLFK_REG_OP);
+
+        if (n == 0 || n > SQRLFK_REG_OPS_MAX || inLength % sizeof(SQRLFK_REG_OP))
+            return STATUS_INVALID_PARAMETER;
+        if (outLength < n * sizeof(ULONG))
+            return STATUS_BUFFER_TOO_SMALL;
+        /* All checked before any runs. */
+        for (i = 0; i < n; i++) {
+            if (ops[i].Op > SQRLFK_REG_WRITE)
+                return STATUS_INVALID_PARAMETER;
+            st = CheckRegister(x, ops[i].Bar, ops[i].Offset);
+            if (!NT_SUCCESS(st))
+                return st;
+        }
+        for (i = 0; i < n; i++) {
+            SQRLFK_REG_OP op = ops[i];      /* result i overwrites op i / 4 (op 0 itself for i = 0) */
+            if (op.Op == SQRLFK_REG_WRITE) {
+                WRITE_REGISTER_ULONG(Register(x, op.Bar, op.Offset), op.Value);
+                words[i] = 0;
+            } else {
+                words[i] = READ_REGISTER_ULONG(Register(x, op.Bar, op.Offset));
+            }
+        }
+        *info = n * sizeof(ULONG);
+        return STATUS_SUCCESS;
+    }
+
+    case IOCTL_SQRLFK_POLL: {
+        SQRLFK_POLL p;
+
+        if (inLength < sizeof(SQRLFK_POLL) || outLength < sizeof(SQRLFK_POLL_RESULT))
+            return STATUS_BUFFER_TOO_SMALL;
+        p = *(SQRLFK_POLL *)buffer;
+        st = CheckRegister(x, p.Bar, p.Offset);
+        if (!NT_SUCCESS(st))
+            return st;
+        if (p.TimeoutUs > SQRLFK_POLL_MAX_US)
+            return STATUS_INVALID_PARAMETER;
+        Poll(x, &p, (SQRLFK_POLL_RESULT *)buffer);
+        *info = sizeof(SQRLFK_POLL_RESULT);
+        return STATUS_SUCCESS;
+    }
+
+    case IOCTL_SQRLFK_DMA_WRITE_DIRECT:
+    case IOCTL_SQRLFK_DMA_READ_DIRECT: {
+        SQRLFK_DMA q;
+        PMDL mdl;
+        PUCHAR user;
+
+        if (inLength < sizeof(SQRLFK_DMA))
+            return STATUS_BUFFER_TOO_SMALL;
+        q = *(SQRLFK_DMA *)buffer;
+        if (x->DmaBar == SQRLFK_NO_BAR || x->DmaVa == NULL)
+            return STATUS_NOT_SUPPORTED;
+        if (q.Length == 0 || (q.Length & 3) || q.Length > SQRLFK_DMA_DIRECT_MAX || q.Length != outLength ||
+            q.Channel > 3)
+            return STATUS_INVALID_PARAMETER;
+        /* The data buffer (lpOutBuffer) for both directions: METHOD_IN_DIRECT locks it for reading,
+           METHOD_OUT_DIRECT for writing. */
+        st = WdfRequestRetrieveOutputWdmMdl(req, &mdl);
+        if (!NT_SUCCESS(st))
+            return st;
+        user = (PUCHAR)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+        if (user == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        st = DirectDma(x, code == IOCTL_SQRLFK_DMA_READ_DIRECT, q.Channel, q.CardAddress, user, q.Length);
+        if (NT_SUCCESS(st))
+            *info = q.Length;
+        return st;
+    }
 
     case IOCTL_SQRLFK_DMA_WRITE:
     case IOCTL_SQRLFK_DMA_READ: {
@@ -367,7 +549,8 @@ VOID SqrlFkIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t outLength,
     ULONG_PTR info = 0;
     NTSTATUS st = STATUS_SUCCESS;
 
-    /* METHOD_BUFFERED: input and output share one system buffer. */
+    /* METHOD_BUFFERED: input and output share one system buffer. The direct requests' input (SQRLFK_DMA) is buffered
+       too; their output buffer is the data, as an MDL (DoIoctl). */
     if (inLength > 0)
         st = WdfRequestRetrieveInputBuffer(request, 0, &buffer, NULL);
     else if (outLength > 0)
@@ -378,7 +561,7 @@ VOID SqrlFkIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t outLength,
         else if (buffer == NULL && code != IOCTL_SQRLFK_GET_INFO)
             st = STATUS_INVALID_PARAMETER;
         else
-            st = DoIoctl(x, code, buffer, (ULONG)inLength, (ULONG)outLength, &info);
+            st = DoIoctl(x, request, code, buffer, (ULONG)inLength, (ULONG)outLength, &info);
     }
     WdfRequestCompleteWithInformation(request, st, NT_SUCCESS(st) ? info : 0);
 }

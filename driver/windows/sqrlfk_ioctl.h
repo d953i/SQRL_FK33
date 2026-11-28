@@ -5,7 +5,7 @@
 #ifndef SQRLFK_IOCTL_H
 #define SQRLFK_IOCTL_H
 
-#define SQRLFK_VERSION      0x00020000          /* 2.0: KMDF */
+#define SQRLFK_VERSION      0x00020001          /* 2.1: register batches, polls, direct DMA (2.0: KMDF) */
 #define SQRLFK_DEVICE_NAME  L"\\\\.\\SqrlFk"     /* + board index 0, 1, ... */
 #define SQRLFK_MAX_BARS     6
 #define SQRLFK_NO_BAR       0xFFFFFFFF
@@ -32,7 +32,27 @@
 /* XDMA card to host. In: SQRLFK_DMA. Out: SQRLFK_DMA_RESULT followed by Length bytes. */
 #define IOCTL_SQRLFK_DMA_READ   SQRLFK_IOCTL(7, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
+/* 2.1. Register reads and writes in order, in one request. In: SQRLFK_REG_OP[n], 1 <= n <= SQRLFK_REG_OPS_MAX.
+   Out: ULONG[n], each read's value (0 for a write). Input and output share the buffer: result i overwrites op i / 4,
+   which has run by then. */
+#define IOCTL_SQRLFK_REG_BATCH  SQRLFK_IOCTL(8, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+/* 2.1. Reads a BAR register until (value & Mask) == Value or TimeoutUs passes. In: SQRLFK_POLL.
+   Out: SQRLFK_POLL_RESULT. */
+#define IOCTL_SQRLFK_POLL       SQRLFK_IOCTL(9, FILE_READ_ACCESS)
+/* 2.1. XDMA transfers between the caller's buffer and the card, without the copies of DMA_WRITE / DMA_READ through
+   the I/O manager: the data buffer is the request's output buffer (lpOutBuffer, locked by the I/O manager), up to
+   SQRLFK_DMA_DIRECT_MAX bytes. The driver moves it through the DMA buffer in halves, copying one while the engine
+   runs on the other. In: SQRLFK_DMA, Length = the data buffer's size. A failed transfer completes the request with
+   STATUS_DEVICE_NOT_READY (no XDMA engine), STATUS_IO_TIMEOUT or STATUS_DEVICE_HARDWARE_ERROR (engine error). */
+#define IOCTL_SQRLFK_DMA_WRITE_DIRECT \
+    CTL_CODE(SQRLFK_DEVICE_TYPE, 0x80A, METHOD_IN_DIRECT, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define IOCTL_SQRLFK_DMA_READ_DIRECT \
+    CTL_CODE(SQRLFK_DEVICE_TYPE, 0x80B, METHOD_OUT_DIRECT, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
 #define SQRLFK_MCAP_DATA_MAX    (1024 * 1024)
+#define SQRLFK_REG_OPS_MAX      4096
+#define SQRLFK_POLL_MAX_US      1000000         /* one poll request waits at most 1 s; repeat it for longer waits */
+#define SQRLFK_DMA_DIRECT_MAX   (256u * 1024 * 1024)
 
 typedef struct _SQRLFK_INFO {
     ULONG Version;                      /* SQRLFK_VERSION of the driver */
@@ -69,5 +89,32 @@ typedef struct _SQRLFK_ACCESS {
     ULONG Offset;                       /* byte offset, dword aligned */
     ULONG Value;                        /* value to write */
 } SQRLFK_ACCESS;
+
+#define SQRLFK_REG_READ         0
+#define SQRLFK_REG_WRITE        1
+
+typedef struct _SQRLFK_REG_OP {
+    ULONG Op;                           /* SQRLFK_REG_READ or SQRLFK_REG_WRITE */
+    ULONG Bar;
+    ULONG Offset;                       /* byte offset, dword aligned */
+    ULONG Value;                        /* value to write */
+} SQRLFK_REG_OP;
+
+typedef struct _SQRLFK_POLL {
+    ULONG Bar;
+    ULONG Offset;                       /* byte offset, dword aligned */
+    ULONG Mask;
+    ULONG Value;                        /* done when (register & Mask) == Value */
+    ULONG TimeoutUs;                    /* at most SQRLFK_POLL_MAX_US */
+    ULONG SpinUs;                       /* reads back to back for this long, then once per timer tick (1 to 15.6 ms) */
+} SQRLFK_POLL;
+
+typedef struct _SQRLFK_POLL_RESULT {
+    ULONG Done;                         /* 1: the condition held, 0: timeout */
+    ULONG Last;                         /* the last value read */
+    ULONG Reads;
+    ULONG Reserved;
+    ULONGLONG Nanoseconds;              /* from the first read to the last */
+} SQRLFK_POLL_RESULT;
 
 #endif

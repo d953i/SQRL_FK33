@@ -4,7 +4,7 @@ Step by step: rebuild the example Vivado project, program the board, and build, 
 For how PCIe Tandem works, see [PCIe_Tandem.md](PCIe_Tandem.md); for the driver internals, see
 [driver/windows/README.md](../driver/windows/README.md).
 
-Branch: `Vivado_2019_2_Tandem` (Vivado 2019.2). Last updated: 2026-10-22.
+Branch: `Vivado_2019_2_Tandem` (Vivado 2019.2). Last updated: 2026-10-24.
 
 ```mermaid
 flowchart LR
@@ -255,6 +255,31 @@ HBM stack 0  0x000000000  4096 KB x 10: H2C  7091 MB/s, C2H  6866 MB/s, data OK
 HBM stack 1  0x100000000  4096 KB x 10: H2C  7093 MB/s, C2H  6869 MB/s, data OK
 ```
 
+**Register and DMA benchmark** (driver 2.1, any build with stage 2 running):
+
+```bat
+sqrl_fk_mcap bench
+sqrl_fk_mcap poll 0x7008 1 1
+```
+
+`bench` times BAR0 register reads one per request, in batches of 1000 (`REG_BATCH`) and as a poll that holds at once
+(`POLL`), then writes and reads back 64 MB of HBM stack 0 (`bench <address> <bytes>` for another target) with buffered
+4 MB requests and with one direct request (`DMA_WRITE_DIRECT` / `DMA_READ_DIRECT`). The rates are what a program sees,
+copies included, and the data is checked. `poll 0x7008 1 1` waits until the DNA ready bit is set. `bench` stops at
+once if BAR0 reads all ones (no stage 2: every read would last a PCIe completion timeout). On the test PC (Gen4 x4,
+fk19x Tandem PCIe build, 2026-10-23):
+
+```text
+BAR0 0x7008 reads: single requests 1.69 us each, batches of 1000 1.086 us each; a poll that holds at once 1.78 us
+DMA 0x000000000, 65536 KB x 5, as the caller sees it:
+  buffered, 4096 KB requests: H2C  3366 MB/s, C2H  2935 MB/s
+  direct, one request:        H2C  6275 MB/s, C2H  6129 MB/s
+  data OK
+```
+
+256 MB direct requests to HBM stack 1 ran at 6.2 GB/s each way, a 10,000,004-byte one (a short last chunk) at 5.6 /
+5.4 GB/s, and 256 KB to the BRAM (one chunk, nothing to overlap) at 4.6 / 4.4 GB/s, all with the data OK.
+
 **All tests in one go:** `scripts\sqrl_fk_pcie_test.bat [stage2.bit]` runs the steps below in order: board and boot
 state, `info`, `load`, `dna`, `loop`. Edit the paths at its top for your build (stage 2 bitstream, driver package, loop
 iterations, log file). It asks for administrator rights, stops after a failed `load`, and writes everything to
@@ -283,6 +308,7 @@ iterations, log file). It asks for administrator rights, stops after a failed `l
 | `No MCAP capability` | Not a Tandem PCIe build |
 | `BAR0 reads all ones` | Stage 2 is not loaded (or its design switch is off) |
 | `The design switch is on: stage 2 is already loaded` | Nothing to do; a stage 2 must be loaded only once after stage 1 |
+| `The design switch is on ...`, but `info` shows no XDMA engines, `dna` reads all ones and the MCAP JTAG ID reads 0 | Stage 2 is not running although the switch is on (seen once, 2026-10-23, cause unknown): `sqrl_fk_mcap -f load` with the stage 2 of the build in the flash |
 | `Stage 2 failed: MCAP status ...` | Wrong file (stage 2 from another build) or a load error: power-cycle and load again |
 | `... DMA ... failed: no XDMA engine` | Stage 2 is not loaded |
 | `... DMA ... failed: engine error, engine status ...` | Nothing at that AXI address (for example the BRAM in an older build), or an AXI error |
@@ -321,3 +347,8 @@ Update this table after every hardware test.
 | Design DNA over PCIe (BAR0) = eFUSE DNA, DNA port in SLR0 | Tandem PCIe + DMA BRAM | 2026-10-23 | passed |
 | XDMA loop test, Gen4 x4: BRAM 256 KB 6.4/6.3 GB/s, HBM stack 0 and 1 4 MB 7.1/6.9 GB/s (H2C/C2H), data OK | Tandem PCIe + DMA BRAM | 2026-10-23 | passed |
 | Tandem PCIe: cold power-on, then stage 2 load | Tandem PCIe | | not tested yet |
+| Driver 2.1 (register batches, polls, direct DMA): build, static analysis, `inf2cat`, `infverif /w` | | 2026-10-23 | passed |
+| Driver 2.1 on the board: `loop` as 2.0; `bench`: register read 1.7 us per request, 1.07 us in batches; direct DMA 6.2 GB/s each way (buffered 3.4 / 2.8 GB/s), 256 KB to 256 MB, data OK; `poll` met and timeout (50 ms: 53.8 ms) | Tandem PCIe + DMA BRAM (fk19x) | 2026-10-23 | passed |
+| `sqrl_fk_mcap -f load` on a board whose design switch was on with no stage 2 running (BAR0 all ones, JTAG ID 0): stage 2 loaded, DNA OK | Tandem PCIe + DMA BRAM (fk19x) | 2026-10-23 | passed |
+| Driver 2.1 from Python (ctypes `DeviceIoControl`: BAR_READ / BAR_WRITE, REG_BATCH, DMA_*_DIRECT; openTPU_FK `fk35/host/sqrlfk.py`): 64 MB at 2.29 / 2.76 GB/s (H2C / C2H) through openTPU's 128-bit channel ports, data OK; upstream openTPU's `otpu-selftest` all pass | openTPU on the Tandem PCIe base | 2026-10-24 | passed |
+| Another project's Tandem PCIe build (openTPU_FK `SQRL_FK35_OTPU_BD`) through these scripts and driver 2.1: `sqrl_fk_program_flash_pc.bat <its .xpr>` (both flashes, boot, re-enumeration Gen4 x4), stage 2 load (39.5 MB in 25.1 s), DNA, `loop` and `bench` (64 MB per memory channel, data OK) | openTPU on the Tandem PCIe base | 2026-10-24 | passed |

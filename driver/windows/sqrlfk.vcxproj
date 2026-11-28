@@ -48,7 +48,7 @@
       <EnablePREfast Condition="'$(Analyze)' == 'true'">true</EnablePREfast>
     </ClCompile>
     <Inf>
-      <TimeStamp>2.0.0.0</TimeStamp>
+      <TimeStamp>2.1.0.0</TimeStamp>
     </Inf>
   </ItemDefinitionGroup>
   <ItemGroup>
